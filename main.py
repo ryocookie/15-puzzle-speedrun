@@ -132,12 +132,14 @@ CONF = _conflict_table()
 #
 # STEP[b * 17 + prev + 1]: moves of the blank at b that do not go
 # straight back to prev (prev = -1 at the root), each as
-# (nb, ch, vertical, l0, l1, l2, ubase).  For a horizontal move
-# (vertical = 0) the affected lines are rowcode[l0], colcode[l1],
-# colcode[l2]; for a vertical move they are colcode[l0],
-# rowcode[l1], rowcode[l2].  ubase + tile indexes UPD, whose entry
-# is (md delta, code delta for line 0, line 1, line 2) for sliding
-# that tile from nb into b.
+# (nb, ch, vertical, l0, l1, l2, ubase, cidx).  For a horizontal
+# move (vertical = 0) the affected lines are rowcode[l0],
+# colcode[l1], colcode[l2]; for a vertical move they are
+# colcode[l0], rowcode[l1], rowcode[l2].  ubase + tile indexes
+# UPD, whose entry is (md delta, code delta for line 0, line 1,
+# line 2) for sliding that tile from nb into b.  cidx is the STEP
+# index of the child node (nb * 17 + b + 1), precomputed so the
+# search never multiplies to find its move list.
 # ------------------------------------------------------------------
 
 STEP = []
@@ -148,7 +150,8 @@ for _b in range(16):
     for _nb, _ch in MOVES[_b]:
         _ubase = (_b * 16 + _nb) * 16
         if _nb // 4 == _r:
-            _opts.append((_nb, _ch, 0, _r, _c, _nb % 4, _ubase))
+            _opts.append((_nb, _ch, 0, _r, _c, _nb % 4, _ubase,
+                          _nb * 17 + _b + 1))
             for _t in range(1, 16):
                 UPD[_ubase + _t] = (
                     MD[_t * 16 + _b] - MD[_t * 16 + _nb],
@@ -157,7 +160,8 @@ for _b in range(16):
                     -COL_DIG[_nb * 16 + _t],
                 )
         else:
-            _opts.append((_nb, _ch, 1, _c, _r, _nb // 4, _ubase))
+            _opts.append((_nb, _ch, 1, _c, _r, _nb // 4, _ubase,
+                          _nb * 17 + _b + 1))
             for _t in range(1, 16):
                 UPD[_ubase + _t] = (
                     MD[_t * 16 + _b] - MD[_t * 16 + _nb],
@@ -222,20 +226,28 @@ def solve_lean(board, blank):
     depth_found = [0]
     bound = md + lc
 
-    def dfs(b, g, md, lc, prev):
-        nodes[0] += 1
-        if nodes[0] > limit:
+    # The default arguments bind the hot tables and state lists as
+    # locals (LOAD_FAST instead of closure-cell loads); bound rides
+    # along as an argument for the same reason.  Search order, node
+    # counting, and pruning are unchanged.
+    def dfs(b, g, md, lc, sidx, bound, _bd=board, _rc=rowcode,
+            _cc=colcode, _path=path, _found=depth_found, _conf=conf,
+            _step=step, _upd=upd, _nodes=nodes, _limit=limit,
+            _inf=INF):
+        n = _nodes[0] + 1
+        _nodes[0] = n
+        if n > _limit:
             raise _Switch
-        best = INF
+        best = _inf
         g1 = g + 1
-        for nb, ch, vertical, l0, l1, l2, ubase in step[b * 17 + prev + 1]:
-            t = board[nb]
-            dmd, d0, d1, d2 = upd[ubase + t]
+        for nb, ch, vertical, l0, l1, l2, ubase, cidx in _step[sidx]:
+            t = _bd[nb]
+            dmd, d0, d1, d2 = _upd[ubase + t]
             nmd = md + dmd
             if nmd == 0:
                 if g1 <= bound:
-                    path[g] = ch
-                    depth_found[0] = g1
+                    _path[g] = ch
+                    _found[0] = g1
                     return -1
                 if g1 < best:
                     best = g1
@@ -248,67 +260,67 @@ def solve_lean(board, blank):
                     best = f_md
                 continue
             if vertical:
-                o0 = colcode[l0]
-                o1 = rowcode[l1]
-                o2 = rowcode[l2]
+                o0 = _cc[l0]
+                o1 = _rc[l1]
+                o2 = _rc[l2]
                 n0 = o0 + d0
                 n1 = o1 + d1
                 n2 = o2 + d2
-                nlc = lc - conf[o0] - conf[o1] - conf[o2] \
-                    + conf[n0] + conf[n1] + conf[n2]
+                nlc = lc - _conf[o0] - _conf[o1] - _conf[o2] \
+                    + _conf[n0] + _conf[n1] + _conf[n2]
                 f = f_md + nlc
                 if f > bound:
                     if f < best:
                         best = f
                     continue
-                path[g] = ch
-                colcode[l0] = n0
-                rowcode[l1] = n1
-                rowcode[l2] = n2
-                board[b] = t
-                board[nb] = 0
-                res = dfs(nb, g1, nmd, nlc, b)
+                _path[g] = ch
+                _cc[l0] = n0
+                _rc[l1] = n1
+                _rc[l2] = n2
+                _bd[b] = t
+                _bd[nb] = 0
+                res = dfs(nb, g1, nmd, nlc, cidx, bound)
                 if res == -1:
                     return -1
-                board[b] = 0
-                board[nb] = t
-                colcode[l0] = o0
-                rowcode[l1] = o1
-                rowcode[l2] = o2
+                _bd[b] = 0
+                _bd[nb] = t
+                _cc[l0] = o0
+                _rc[l1] = o1
+                _rc[l2] = o2
             else:
-                o0 = rowcode[l0]
-                o1 = colcode[l1]
-                o2 = colcode[l2]
+                o0 = _rc[l0]
+                o1 = _cc[l1]
+                o2 = _cc[l2]
                 n0 = o0 + d0
                 n1 = o1 + d1
                 n2 = o2 + d2
-                nlc = lc - conf[o0] - conf[o1] - conf[o2] \
-                    + conf[n0] + conf[n1] + conf[n2]
+                nlc = lc - _conf[o0] - _conf[o1] - _conf[o2] \
+                    + _conf[n0] + _conf[n1] + _conf[n2]
                 f = f_md + nlc
                 if f > bound:
                     if f < best:
                         best = f
                     continue
-                path[g] = ch
-                rowcode[l0] = n0
-                colcode[l1] = n1
-                colcode[l2] = n2
-                board[b] = t
-                board[nb] = 0
-                res = dfs(nb, g1, nmd, nlc, b)
+                _path[g] = ch
+                _rc[l0] = n0
+                _cc[l1] = n1
+                _cc[l2] = n2
+                _bd[b] = t
+                _bd[nb] = 0
+                res = dfs(nb, g1, nmd, nlc, cidx, bound)
                 if res == -1:
                     return -1
-                board[b] = 0
-                board[nb] = t
-                rowcode[l0] = o0
-                colcode[l1] = o1
-                colcode[l2] = o2
+                _bd[b] = 0
+                _bd[nb] = t
+                _rc[l0] = o0
+                _cc[l1] = o1
+                _cc[l2] = o2
             if res < best:
                 best = res
         return best
 
     while True:
-        res = dfs(blank, 0, md, lc, -1)
+        res = dfs(blank, 0, md, lc, blank * 17, bound)
         if res == -1:
             return "".join(path[:depth_found[0]])
         bound = res
