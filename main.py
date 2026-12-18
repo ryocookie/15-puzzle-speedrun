@@ -1,141 +1,213 @@
-"""Optimal 15-puzzle solver: canonical shortest move sequences.
+"""Optimal 15-puzzle solver emitting canonical shortest move strings.
 
-Strategy: IDA* trying moves in D, L, R, U order, so the first shortest
-solution found is the canonical one.  Each board starts on a lean IDA*
-whose heuristic is Manhattan distance plus linear conflicts, both
-maintained incrementally (a move updates the three affected line codes
-by table deltas and rescores them through a 625-entry conflict table).
-If one board's lean search exceeds its expansion budget, that board
-alone is re-solved by the PDB-guided IDA* in pdb_mod.py (additive
-disjoint pattern databases, 4-4-4-3 row groups reused for the column
-partition through a coordinate transpose, h = max(row sum, column
-sum)).  pdb_mod is imported on the first switch and its tables are
-decoded once per process; the next board starts lean again.  The
-budget is larger while the tables are still undecoded, because the
-first switch also pays the decode.  If pdb_mod is unavailable, the
-lean search simply runs without a budget.  Repeated boards are
-answered from a cache.
+Canonical means: among all shortest solutions, the one that is
+lexicographically first under the move order D < L < R < U.  A
+depth-first IDA* that always expands moves in D, L, R, U order and
+stops at the first goal found at the optimal bound produces exactly
+that string, so every search below is such an IDA*.
 
-Reads the single /input/<id>.in file (one board per line, sixteen
-integers, 0 the blank) and writes one move sequence per line to
+Two engines share that discipline:
+
+* A lean IDA* guided by Manhattan distance plus linear conflicts.
+  Both parts are maintained incrementally: a move touches three of
+  the eight row/column "line codes" (base-5 packings of the goal
+  slots of the tiles that belong to the line), and a 625-entry table
+  maps a code to its conflict cost, 2 * (k - LIS) for the k tiles of
+  the line that belong to it.  (Charging 2 per inverted pair would
+  count one tile several times and overestimate, so the LIS form is
+  the admissible one.)
+
+* A pattern-database IDA* in pdb_mod.py (additive disjoint PDBs,
+  row groups 4-4-4-3 reused for the column partition through a
+  transpose, h = max of the two sums).  It is imported lazily, only
+  when some board's lean search runs past its node budget; the
+  budget is generous while the tables are still undecoded (the
+  first switch pays the decode) and tiny afterwards, because once
+  the tables are resident the PDB search is the faster engine for
+  anything beyond trivial boards.  Every board still starts lean,
+  so shallow boards never pay PDB setup.  If pdb_mod cannot be
+  imported, the lean engine simply runs unbounded.
+
+Input: the single /input/<id>.in file, one board per line, sixteen
+integers (0 = blank).  Output: one move string per line in
 /output/<id>.out.
 """
 
 import os
 
-# Moves per blank cell, in canonical D, L, R, U order.
-MOVES = []
-for _b in range(16):
-    _r, _c = divmod(_b, 4)
-    _ms = []
-    if _r < 3:
-        _ms.append((_b + 4, "D"))
-    if _c > 0:
-        _ms.append((_b - 1, "L"))
-    if _c < 3:
-        _ms.append((_b + 1, "R"))
-    if _r > 0:
-        _ms.append((_b - 4, "U"))
-    MOVES.append(tuple(_ms))
-MOVES = tuple(MOVES)
+# ------------------------------------------------------------------
+# Board geometry: canonical moves (D, L, R, U) per blank cell.
+# ------------------------------------------------------------------
 
-# Lean moves per blank cell and previous blank cell (index
-# b * 17 + prev + 1; prev = -1 at the root): (nb, ch, kind, x, y, z,
-# lupd_base), with the move back to prev already removed.  kind 0 is
-# a horizontal move (x = row, y = blank column, z = tile column);
-# kind 1 is vertical (x = column, y = blank row, z = tile row).
-# lupd_base indexes LUPD by tile.
-LMOVES = []
-for _b in range(16):
-    _r, _c = divmod(_b, 4)
-    _ms = []
-    for _nb, _ch in MOVES[_b]:
-        if (_nb >> 2) == _r:
-            _ms.append((_nb, _ch, 0, _r, _c, _nb & 3, (_b * 16 + _nb) * 16))
-        else:
-            _ms.append((_nb, _ch, 1, _c, _r, _nb >> 2, (_b * 16 + _nb) * 16))
-    for _prev in range(-1, 16):
-        LMOVES.append(tuple(_m for _m in _ms if _m[0] != _prev))
-LMOVES = tuple(LMOVES)
 
-# MDIST[tile * 16 + pos]: Manhattan distance of tile at pos.
-MDIST = bytes.fromhex("00000000000000000000000000000000000102030102030402030405030405060100010202010203030203040403040502010001030201020403020305040304030201000403020105040302060504030102030400010203010203040203040502010203010001020201020303020304030201020201000103020102040302030403020103020100040302010504030202030405010203040001020301020304030203040201020301000102020102030403020303020102020100010302010205040302040302010302010004030201030405060203040501020304000102030403040503020304020102030100010205040304040302030302010202010001")
+def _canonical_moves():
+    table = []
+    for b in range(16):
+        r, c = divmod(b, 4)
+        opts = []
+        if r != 3:
+            opts.append((b + 4, "D"))
+        if c != 0:
+            opts.append((b - 1, "L"))
+        if c != 3:
+            opts.append((b + 1, "R"))
+        if r != 0:
+            opts.append((b - 4, "U"))
+        table.append(tuple(opts))
+    return tuple(table)
 
-# RDIG[pos * 16 + tile]: contribution of tile at pos to its row code:
-# (goal column + 1) * 5**col when tile belongs to that row, else 0.
-# CDIG is the column analogue.  A line code is the sum of its cells'
-# contributions, so a move updates codes by adding/subtracting these.
+
+MOVES = _canonical_moves()
+
+# ------------------------------------------------------------------
+# Lean heuristic tables.
+#
+# MD[t * 16 + p]: Manhattan distance of tile t sitting at cell p.
+#
+# ROW_DIG[p * 16 + t]: if tile t belongs to the row of cell p, its
+# contribution (goal column + 1) * 5 ** column to that row's code,
+# else 0.  COL_DIG is the transposed analogue.  A line code is the
+# sum of the contributions of the tiles currently in the line, so a
+# move updates codes by adding precomputed deltas.
+#
+# CONF[code]: conflict cost of one line.  The nonzero base-5 digits
+# of the code, read left to right, are the goal slots of the tiles
+# that belong to the line.  Tiles that never leave the line keep
+# their relative order, so at least k - LIS(digits) of the k
+# belonging tiles must step out of the line and back, two extra
+# moves each beyond Manhattan distance.
+# ------------------------------------------------------------------
+
+MD = tuple(
+    abs((t - 1) // 4 - p // 4) + abs((t - 1) % 4 - p % 4) if t else 0
+    for t in range(16) for p in range(16)
+)
+
 _POW5 = (1, 5, 25, 125)
-RDIG = tuple(
-    ((t - 1) % 4 + 1) * _POW5[p & 3] if t and (t - 1) // 4 == p >> 2 else 0
-    for p in range(16) for t in range(16))
-CDIG = tuple(
-    ((t - 1) // 4 + 1) * _POW5[p >> 2] if t and (t - 1) % 4 == p & 3 else 0
-    for p in range(16) for t in range(16))
+ROW_DIG = tuple(
+    ((t - 1) % 4 + 1) * _POW5[p % 4]
+    if t and (t - 1) // 4 == p // 4 else 0
+    for p in range(16) for t in range(16)
+)
+COL_DIG = tuple(
+    ((t - 1) // 4 + 1) * _POW5[p // 4]
+    if t and (t - 1) % 4 == p % 4 else 0
+    for p in range(16) for t in range(16)
+)
 
-# CONF[code]: linear-conflict cost of one line.  code packs the four
-# digits (base 5, digit = goal position + 1 for belonging tiles, else
-# 0).  Tiles that stay in the line must appear in goal order, so at
-# least k - LIS(digits) of the k belonging tiles must leave the line,
-# each costing 2 moves beyond Manhattan distance.  (Counting inverted
-# pairs instead would charge a tile in several conflicts several
-# times and overestimate.)
-CONF = bytes.fromhex("00000000000002020202000002020200000002020000000002000202020202040404040202040404020202040402020202040000020202000202020202020404040202020404020202020400000002020002020202000002020202020204040202020204000000000200020202020000020202000000020202020202040002020202020404040402020404040202020404020202020402040404040406060606040406060604040406060404040406020204040402040404040404060606040404060604040404060202020404020404040402020404040404040606040404040602020202040204040404020204040402020204040404040406000002020200020202020202040404020202040402020202040002020202020404040402040404040204040404020404040402020404040204040404040406060604040406060404040406020202040402040404040202040404040404060604040404060202020204020404040402020404040202020404040404040600000002020002020202000002020202020204040202020204000202020202040404040202040404020404040402040404040000020202000202020202020404040202040404020204040402020204040204040404020204040404040406060404040406020202020402040404040202040404020202040404040404060000000002000202020200000202020000000202020202020400020202020204040404020204040402020204040204040404000002020200020202020202040404020202040402020404040000000202000202020200000202020202020404020202040402020202040204040404020204040402020204040404040406")
 
-# LUPD[(blank * 16 + nb) * 16 + tile]: (Manhattan delta, code delta 1,
-# code delta 2, code delta 3) for moving tile from nb into blank.
-# Horizontal move: deltas apply to rowcode[row], colcode[blank col],
-# colcode[tile col].  Vertical: colcode[col], rowcode[blank row],
-# rowcode[tile row].
-LUPD = [None] * (16 * 16 * 16)
-for _b in range(16):
-    for _nb, _ch, _kind, _x, _y, _z, _base in LMOVES[_b * 17]:
-        for _t in range(1, 16):
-            _mdd = MDIST[_t * 16 + _b] - MDIST[_t * 16 + _nb]
-            if _kind == 0:
-                LUPD[_base + _t] = (_mdd,
-                                    RDIG[_b * 16 + _t] - RDIG[_nb * 16 + _t],
-                                    CDIG[_b * 16 + _t],
-                                    -CDIG[_nb * 16 + _t])
+def _conflict_table():
+    table = bytearray(625)
+    for code in range(625):
+        digits = []
+        x = code
+        for _ in range(4):
+            d = x % 5
+            x //= 5
+            if d:
+                digits.append(d)
+        # Length of the longest increasing subsequence (digits are
+        # distinct goal slots, so a plain patience scan works).
+        tails = []
+        for d in digits:
+            lo, hi = 0, len(tails)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if tails[mid] < d:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo == len(tails):
+                tails.append(d)
             else:
-                LUPD[_base + _t] = (_mdd,
-                                    CDIG[_b * 16 + _t] - CDIG[_nb * 16 + _t],
-                                    RDIG[_b * 16 + _t],
-                                    -RDIG[_nb * 16 + _t])
+                tails[lo] = d
+        table[code] = 2 * (len(digits) - len(tails))
+    return bytes(table)
+
+
+CONF = _conflict_table()
+
+# ------------------------------------------------------------------
+# Lean move table.
+#
+# STEP[b * 17 + prev + 1]: moves of the blank at b that do not go
+# straight back to prev (prev = -1 at the root), each as
+# (nb, ch, vertical, l0, l1, l2, ubase).  For a horizontal move
+# (vertical = 0) the affected lines are rowcode[l0], colcode[l1],
+# colcode[l2]; for a vertical move they are colcode[l0],
+# rowcode[l1], rowcode[l2].  ubase + tile indexes UPD, whose entry
+# is (md delta, code delta for line 0, line 1, line 2) for sliding
+# that tile from nb into b.
+# ------------------------------------------------------------------
+
+STEP = []
+UPD = [None] * (16 * 16 * 16)
+for _b in range(16):
+    _r, _c = divmod(_b, 4)
+    _opts = []
+    for _nb, _ch in MOVES[_b]:
+        _ubase = (_b * 16 + _nb) * 16
+        if _nb // 4 == _r:
+            _opts.append((_nb, _ch, 0, _r, _c, _nb % 4, _ubase))
+            for _t in range(1, 16):
+                UPD[_ubase + _t] = (
+                    MD[_t * 16 + _b] - MD[_t * 16 + _nb],
+                    ROW_DIG[_b * 16 + _t] - ROW_DIG[_nb * 16 + _t],
+                    COL_DIG[_b * 16 + _t],
+                    -COL_DIG[_nb * 16 + _t],
+                )
+        else:
+            _opts.append((_nb, _ch, 1, _c, _r, _nb // 4, _ubase))
+            for _t in range(1, 16):
+                UPD[_ubase + _t] = (
+                    MD[_t * 16 + _b] - MD[_t * 16 + _nb],
+                    COL_DIG[_b * 16 + _t] - COL_DIG[_nb * 16 + _t],
+                    ROW_DIG[_b * 16 + _t],
+                    -ROW_DIG[_nb * 16 + _t],
+                )
+    for _prev in range(-1, 16):
+        STEP.append(tuple(o for o in _opts if o[0] != _prev))
+STEP = tuple(STEP)
 
 INF = 1 << 30
-NODE = [0]
-LIMIT = [0]
+
+# Lean node budgets per board (see module docstring).
+COLD_BUDGET = 20000
+WARM_BUDGET = 25
+
+_nodes = [0]
+_limit = [0]
 
 
 class _Switch(Exception):
-    """Raised when the lean search should hand over to the PDB search."""
+    """The lean search exceeded its budget; hand the board to PDB."""
 
 
 def solve_lean(board, blank):
-    lmoves = LMOVES
-    lupd = LUPD
-    mdist = MDIST
-    rdig = RDIG
-    cdig = CDIG
+    step = STEP
+    upd = UPD
+    md_tab = MD
+    rdig = ROW_DIG
+    cdig = COL_DIG
     conf = CONF
-    node = NODE
-    lim = LIMIT[0]
+    nodes = _nodes
+    limit = _limit[0]
 
     md = 0
     for p in range(16):
-        md += mdist[board[p] * 16 + p]
+        md += md_tab[board[p] * 16 + p]
     if md == 0:
         return ""
+
     rowcode = [0, 0, 0, 0]
     colcode = [0, 0, 0, 0]
     lc = 0
     for r in range(4):
-        base = r * 4
-        code = (rdig[base * 16 + board[base]]
-                + rdig[(base + 1) * 16 + board[base + 1]]
-                + rdig[(base + 2) * 16 + board[base + 2]]
-                + rdig[(base + 3) * 16 + board[base + 3]])
+        a = r * 4
+        code = (rdig[a * 16 + board[a]]
+                + rdig[(a + 1) * 16 + board[a + 1]]
+                + rdig[(a + 2) * 16 + board[a + 2]]
+                + rdig[(a + 3) * 16 + board[a + 3]])
         rowcode[r] = code
         lc += conf[code]
     for c in range(4):
@@ -147,52 +219,52 @@ def solve_lean(board, blank):
         lc += conf[code]
 
     path = [None] * 128
-    sol = [0]
+    depth_found = [0]
     bound = md + lc
 
     def dfs(b, g, md, lc, prev):
-        node[0] += 1
-        if node[0] > lim:
+        nodes[0] += 1
+        if nodes[0] > limit:
             raise _Switch
         best = INF
         g1 = g + 1
-        for nb, ch, kind, x, y, z, base in lmoves[b * 17 + prev + 1]:
+        for nb, ch, vertical, l0, l1, l2, ubase in step[b * 17 + prev + 1]:
             t = board[nb]
-            mdd, d1, d2, d3 = lupd[base + t]
-            nmd = md + mdd
+            dmd, d0, d1, d2 = upd[ubase + t]
+            nmd = md + dmd
             if nmd == 0:
-                if g1 > bound:
-                    if g1 < best:
-                        best = g1
-                    continue
-                path[g] = ch
-                sol[0] = g1
-                return -1
-            if g1 + nmd > bound:
-                # Manhattan distance alone already exceeds the bound;
-                # g1 + nmd is a lower bound of the child's f, so using
-                # it as the next-bound candidate stays correct.
-                if g1 + nmd < best:
-                    best = g1 + nmd
+                if g1 <= bound:
+                    path[g] = ch
+                    depth_found[0] = g1
+                    return -1
+                if g1 < best:
+                    best = g1
                 continue
-            if kind == 0:
-                oc1 = rowcode[x]
-                oc2 = colcode[y]
-                oc3 = colcode[z]
-                nc1 = oc1 + d1
-                nc2 = oc2 + d2
-                nc3 = oc3 + d3
-                nlc = lc - conf[oc1] - conf[oc2] - conf[oc3] \
-                    + conf[nc1] + conf[nc2] + conf[nc3]
-                f = g1 + nmd + nlc
+            f_md = g1 + nmd
+            if f_md > bound:
+                # Manhattan distance alone busts the bound; f_md is
+                # still a valid next-bound candidate for this child.
+                if f_md < best:
+                    best = f_md
+                continue
+            if vertical:
+                o0 = colcode[l0]
+                o1 = rowcode[l1]
+                o2 = rowcode[l2]
+                n0 = o0 + d0
+                n1 = o1 + d1
+                n2 = o2 + d2
+                nlc = lc - conf[o0] - conf[o1] - conf[o2] \
+                    + conf[n0] + conf[n1] + conf[n2]
+                f = f_md + nlc
                 if f > bound:
                     if f < best:
                         best = f
                     continue
                 path[g] = ch
-                rowcode[x] = nc1
-                colcode[y] = nc2
-                colcode[z] = nc3
+                colcode[l0] = n0
+                rowcode[l1] = n1
+                rowcode[l2] = n2
                 board[b] = t
                 board[nb] = 0
                 res = dfs(nb, g1, nmd, nlc, b)
@@ -200,27 +272,27 @@ def solve_lean(board, blank):
                     return -1
                 board[b] = 0
                 board[nb] = t
-                rowcode[x] = oc1
-                colcode[y] = oc2
-                colcode[z] = oc3
+                colcode[l0] = o0
+                rowcode[l1] = o1
+                rowcode[l2] = o2
             else:
-                oc1 = colcode[x]
-                oc2 = rowcode[y]
-                oc3 = rowcode[z]
-                nc1 = oc1 + d1
-                nc2 = oc2 + d2
-                nc3 = oc3 + d3
-                nlc = lc - conf[oc1] - conf[oc2] - conf[oc3] \
-                    + conf[nc1] + conf[nc2] + conf[nc3]
-                f = g1 + nmd + nlc
+                o0 = rowcode[l0]
+                o1 = colcode[l1]
+                o2 = colcode[l2]
+                n0 = o0 + d0
+                n1 = o1 + d1
+                n2 = o2 + d2
+                nlc = lc - conf[o0] - conf[o1] - conf[o2] \
+                    + conf[n0] + conf[n1] + conf[n2]
+                f = f_md + nlc
                 if f > bound:
                     if f < best:
                         best = f
                     continue
                 path[g] = ch
-                colcode[x] = nc1
-                rowcode[y] = nc2
-                rowcode[z] = nc3
+                rowcode[l0] = n0
+                colcode[l1] = n1
+                colcode[l2] = n2
                 board[b] = t
                 board[nb] = 0
                 res = dfs(nb, g1, nmd, nlc, b)
@@ -228,9 +300,9 @@ def solve_lean(board, blank):
                     return -1
                 board[b] = 0
                 board[nb] = t
-                colcode[x] = oc1
-                rowcode[y] = oc2
-                rowcode[z] = oc3
+                rowcode[l0] = o0
+                colcode[l1] = o1
+                colcode[l2] = o2
             if res < best:
                 best = res
         return best
@@ -238,65 +310,55 @@ def solve_lean(board, blank):
     while True:
         res = dfs(blank, 0, md, lc, -1)
         if res == -1:
-            return "".join(path[:sol[0]])
+            return "".join(path[:depth_found[0]])
         bound = res
 
 
-# Per-board lean expansion budgets.  Every board starts on the lean
-# search; only a board whose lean search exceeds its budget is
-# re-solved by the PDB search.  COLD applies while the pattern
-# databases are still undecoded (the first switch pays the decode on
-# top of the wasted lean work, so the budget is large); WARM applies
-# once they are in memory.  The tables are decoded at most once per
-# process, and the next board starts lean again even after a switch.
-COLD_BUDGET = 20000
-WARM_BUDGET = 250
+# ------------------------------------------------------------------
+# Lazy PDB engine and the per-board dispatch.
+# ------------------------------------------------------------------
 
-# The PDB search lives in pdb_mod.py, imported on the first switch so
-# that runs without a switch never pay its compile cost.  If the
-# module is unavailable, boards fall back to the lean search with no
-# budget limit.
-_PDB_SOLVE = None
+_pdb_solve = None  # None = not tried yet, False = unavailable
 
 
-def _pdb_solve(board, blank):
-    global _PDB_SOLVE
-    if _PDB_SOLVE is None:
+def _solve_with_pdb(board, blank):
+    global _pdb_solve
+    if _pdb_solve is None:
         try:
             from pdb_mod import solve_pdb
         except ImportError:
-            _PDB_SOLVE = False
+            _pdb_solve = False
         else:
-            _PDB_SOLVE = solve_pdb
-    if _PDB_SOLVE:
-        return _PDB_SOLVE(list(board), blank)
-    NODE[0] = 0
-    LIMIT[0] = 1 << 62
+            _pdb_solve = solve_pdb
+    if _pdb_solve:
+        return _pdb_solve(list(board), blank)
+    _nodes[0] = 0
+    _limit[0] = 1 << 62
     return solve_lean(list(board), blank)
 
 
 def solve_all(boards):
     cache = {}
-    out = []
+    answers = []
     for board in boards:
         key = bytes(board)
         ans = cache.get(key)
         if ans is None:
             blank = board.index(0)
-            NODE[0] = 0
-            if _PDB_SOLVE:
-                LIMIT[0] = WARM_BUDGET
-            elif _PDB_SOLVE is False:
-                LIMIT[0] = 1 << 62
+            _nodes[0] = 0
+            if _pdb_solve:
+                _limit[0] = WARM_BUDGET
+            elif _pdb_solve is False:
+                _limit[0] = 1 << 62
             else:
-                LIMIT[0] = COLD_BUDGET
+                _limit[0] = COLD_BUDGET
             try:
                 ans = solve_lean(list(board), blank)
             except _Switch:
-                ans = _pdb_solve(board, blank)
+                ans = _solve_with_pdb(board, blank)
             cache[key] = ans
-        out.append(ans)
-    return out
+        answers.append(ans)
+    return answers
 
 
 def main():
